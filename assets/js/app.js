@@ -592,6 +592,7 @@ const app = createApp({
             fontSize: window.innerWidth > 768 ? 16 : 14,
             imageGenProvider: ImageGeneration.defaultProviderId,
             imageGenKey: '',
+            nonbiriImageApiUrl: '',
             nonbiriImageModel: '',
             imageStyle: 'vertical',
             customImageArtists: '',
@@ -859,7 +860,7 @@ const app = createApp({
         });
 
         // Watch image gen and model settings for sync
-        watch(() => [settings.imageGenKey, settings.imageGenProvider, settings.imageModel, settings.nonbiriImageModel, settings.imageStyle, settings.customImageArtists, settings.imageGenCount, settings.qualityModel, settings.balancedModel, settings.fastModel, settings.uiTemplateModel], () => {
+        watch(() => [settings.imageGenKey, settings.imageGenProvider, settings.nonbiriImageApiUrl, settings.imageModel, settings.nonbiriImageModel, settings.imageStyle, settings.customImageArtists, settings.imageGenCount, settings.qualityModel, settings.balancedModel, settings.fastModel, settings.uiTemplateModel], () => {
             syncSettingsToGenerator();
         });
 
@@ -1790,6 +1791,7 @@ const app = createApp({
                 if (!ImageGeneration.providers[settings.imageGenProvider]) {
                     settings.imageGenProvider = ImageGeneration.defaultProviderId;
                 }
+                settings.nonbiriImageApiUrl = String(settings.nonbiriImageApiUrl || '').trim();
                 settings.nonbiriImageModel = String(settings.nonbiriImageModel || '').trim();
                 settings.imageGenCount = Math.min(8, Math.max(2, Math.round(Number(settings.imageGenCount) || 2)));
                 // Fonts are chosen per context now; drop the retired global font setting.
@@ -2037,6 +2039,7 @@ const app = createApp({
             const token = isNonbiri
                 ? settings.imageGenKey.trim()
                 : (request.searchParams.get('token') || settings.imageGenKey.trim());
+            const nonbiriApiUrl = isNonbiri ? String(settings.nonbiriImageApiUrl || '').trim() : '';
             const prompt = String(promptOverride || request.searchParams.get('tag') || '').trim();
             if (!isNonbiri) request.searchParams.set('token', token);
 
@@ -2044,7 +2047,7 @@ const app = createApp({
             // of the cache key too.  Legacy requests already contain tag=... .
             const reusableUrl = new URL(request.href);
             if (!isNonbiri) reusableUrl.searchParams.set('nocache', '0');
-            const reusableKey = isNonbiri ? `${reusableUrl.href}\u0000${prompt}` : reusableUrl.href;
+            const reusableKey = isNonbiri ? `${reusableUrl.href}\u0000${prompt}\u0000${nonbiriApiUrl}` : reusableUrl.href;
             const key = fresh ? `${reusableKey}#${Date.now()}-${Math.random()}` : reusableKey;
             if (generatedImageTasks.has(key)) return generatedImageTasks.get(key);
 
@@ -2054,6 +2057,7 @@ const app = createApp({
                 baseUrl: request.origin,
                 token,
                 providerId,
+                apiUrl: nonbiriApiUrl,
                 prompt,
                 cards: new Set(),
                 job: null
@@ -2071,6 +2075,7 @@ const app = createApp({
                     try {
                         const result = await ImageGeneration.generateImage({
                             apiKey: token,
+                            apiUrl: nonbiriApiUrl,
                             model: request.searchParams.get('model') || String(settings.nonbiriImageModel || '').trim(),
                             prompt: ImageGeneration.buildPrompt(prompt, request.searchParams.get('artist') || ''),
                             size: request.searchParams.get('size') || settings.imageSize,
@@ -2315,7 +2320,15 @@ const app = createApp({
             if (isAutoImageGenEnabled.value) {
                 showToast(`生图服务已切换：${ImageGeneration.getProvider(providerId).shortLabel}`, 'success');
             }
-            if (settings.imageGenKey.trim()) nextTick(() => checkImageGenStatus());
+            if (settings.imageGenKey.trim() && String(settings.nonbiriImageApiUrl || '').trim()) {
+                nextTick(() => checkImageGenStatus());
+            }
+        });
+
+        watch(() => settings.nonbiriImageApiUrl, () => {
+            if (!isNonbiriImageProvider.value) return;
+            imageGenStatus.value = 'unknown';
+            imageGenLatency.value = 0;
         });
 
         watch(() => settings.nonbiriImageModel, () => {
@@ -3576,13 +3589,13 @@ const app = createApp({
 
         const checkImageGenStatus = async () => {
             if (isNonbiriImageProvider.value) {
-                if (!settings.imageGenKey.trim()) {
+                if (!settings.imageGenKey.trim() || !String(settings.nonbiriImageApiUrl || '').trim()) {
                     imageGenStatus.value = 'unknown';
                     imageGenLatency.value = 0;
                     return;
                 }
                 await checkConnectionStatus(imageGenStatus, imageGenLatency, 'Nonbiri Image API', signal => (
-                    ImageGeneration.testConnection({ apiKey: settings.imageGenKey, signal })
+                    ImageGeneration.testConnection({ apiKey: settings.imageGenKey, apiUrl: settings.nonbiriImageApiUrl, signal })
                 ));
                 return;
             }
@@ -3597,8 +3610,13 @@ const app = createApp({
 
         const fetchNonbiriImageModels = async () => {
             const apiKey = settings.imageGenKey.trim();
+            const apiUrl = String(settings.nonbiriImageApiUrl || '').trim();
             if (!apiKey) {
                 showToast('请先填写 NonbiriAPI 密钥', 'warning');
+                return;
+            }
+            if (!apiUrl) {
+                showToast('请先填写生图接口地址', 'warning');
                 return;
             }
             if (fetchingNonbiriImageModels.value) return;
@@ -3606,7 +3624,7 @@ const app = createApp({
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), 45000);
             try {
-                const ids = await ImageGeneration.listModels({ apiKey, signal: controller.signal });
+                const ids = await ImageGeneration.listModels({ apiKey, apiUrl, signal: controller.signal });
                 nonbiriImageModelList.value = ImageGeneration.sortImageModelIds(ids);
                 if (nonbiriImageModelList.value.length) {
                     showToast(`已获取 ${nonbiriImageModelList.value.length} 个模型，可从输入框候选列表中选择`, 'success');
@@ -6905,7 +6923,9 @@ const app = createApp({
             if (isNonbiriImageProvider.value) {
                 imageGenStatus.value = 'unknown';
                 imageGenLatency.value = 0;
-                if (settings.imageGenKey.trim()) nextTick(() => checkImageGenStatus());
+                if (settings.imageGenKey.trim() && String(settings.nonbiriImageApiUrl || '').trim()) {
+                    nextTick(() => checkImageGenStatus());
+                }
             }
         });
 

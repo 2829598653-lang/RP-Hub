@@ -1538,17 +1538,20 @@
                                                 menu-class="text-sm">
                                             </custom-select>
                                             <p class="mt-2 text-xs leading-relaxed text-gray-500">
-                                                NonbiriAPI 使用 OpenAI 兼容的 <code>/v1/images/generations</code> 接口，需填写 Nonbiri 控制台签发的密钥与可用的生图模型 ID。旧版 STA1N / NAI 接入仍然保留。
+                                                NonbiriAPI 使用 OpenAI 兼容的 <code>/v1/images/generations</code> 接口。生图地址由你自行填写，密钥、模型 ID 和实际渠道以对应服务商控制台为准；旧版 STA1N / NAI 接入仍然保留。
                                             </p>
                                         </div>
 
                                         <!-- Nonbiri Endpoint -->
                                         <div v-if="settings.imageGenProvider === 'nonbiri'" class="min-w-0 md:col-span-2">
-                                            <label class="settings-label">接口地址</label>
-                                            <div class="settings-control flex items-center overflow-x-auto font-mono text-xs"
-                                                aria-label="NonbiriAPI 接口基础地址">
-                                                {{ imageGenProviderInfo.baseUrl }}/images/generations
-                                            </div>
+                                            <label class="settings-label">生图接口地址</label>
+                                            <input v-model.trim="settings.nonbiriImageApiUrl" type="url"
+                                                class="settings-control font-mono"
+                                                autocomplete="off" spellcheck="false"
+                                                placeholder="https://nonbiri.sweet-home.io/v1 或完整的 /images/generations 地址">
+                                            <p class="mt-2 text-xs leading-relaxed text-gray-500">
+                                                可填写基础地址（例如 <code>https://nonbiri.sweet-home.io/v1</code>），也可以填写完整生图地址（例如 <code>https://nonbiri.sweet-home.io/v1/images/generations</code>）。“获取可用模型”和连接检测会自动使用对应地址；地址留空时不会发起生图请求。
+                                            </p>
                                         </div>
 
                                         <!-- Image Key -->

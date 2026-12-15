@@ -40,6 +40,41 @@
 
     const cleanBaseUrl = (value) => String(value || '').trim().replace(/\/+$/, '');
 
+    const parseHttpUrl = (value, label) => {
+        const raw = String(value || '').trim();
+        if (!raw) throw new Error(`请先填写${label}`);
+        let url;
+        try {
+            url = new URL(raw);
+        } catch {
+            throw new Error(`${label}格式无效，请填写以 http:// 或 https:// 开头的完整地址`);
+        }
+        if (!['http:', 'https:'].includes(url.protocol)) {
+            throw new Error(`${label}只支持 http:// 或 https:// 地址`);
+        }
+        url.hash = '';
+        return url;
+    };
+
+    // Accept either an API base (for example https://host/v1) or a complete
+    // /images/generations URL.  This keeps the setting forgiving when users
+    // copy different address formats from a provider's console.
+    const resolveImageApiUrl = (value) => {
+        const url = parseHttpUrl(value, '生图接口地址');
+        let pathname = url.pathname.replace(/\/+$/, '');
+        if (!/\/images\/generations$/i.test(pathname)) {
+            pathname = `${pathname}/images/generations`.replace(/\/{2,}/g, '/');
+        }
+        url.pathname = pathname;
+        return url.href;
+    };
+
+    const resolveModelsApiUrl = (value) => {
+        const url = new URL(resolveImageApiUrl(value));
+        url.pathname = url.pathname.replace(/\/images\/generations$/i, '/models');
+        return url.href;
+    };
+
     const buildEndpoint = (providerId, path) => {
         const provider = getProvider(providerId);
         return `${cleanBaseUrl(provider.baseUrl)}/${String(path || '').replace(/^\/+/, '')}`;
@@ -172,11 +207,12 @@
      * Generate one image through Nonbiri's OpenAI-compatible endpoint.
      * @returns {Promise<{url: string, revisedPrompt?: string}>}
      */
-    const generateImage = async ({ apiKey, model, prompt, size = '竖图', signal } = {}) => {
+    const generateImage = async ({ apiKey, apiUrl, model, prompt, size = '竖图', signal } = {}) => {
         const key = String(apiKey || '').trim();
         const modelId = String(model || '').trim();
         const cleanPrompt = String(prompt || '').trim();
         if (!key) throw new Error('请先在生图设置中填写 NonbiriAPI 密钥');
+        const endpoint = resolveImageApiUrl(apiUrl);
         if (!modelId) throw new Error('请先填写 NonbiriAPI 的生图模型 ID（可先获取可用模型）');
         if (!cleanPrompt) throw new Error('生图提示词为空');
 
@@ -184,7 +220,7 @@
             const body = { model: modelId, prompt: cleanPrompt, n: 1 };
             const normalizedSize = normalizeSize(size);
             if (withSize && normalizedSize) body.size = normalizedSize;
-            const response = await fetch(buildEndpoint('nonbiri', 'images/generations'), {
+            const response = await fetch(endpoint, {
                 method: 'POST',
                 headers: makeHeaders(key, true),
                 body: JSON.stringify(body),
@@ -221,10 +257,11 @@
         }
     };
 
-    const listModels = async ({ apiKey, signal } = {}) => {
+    const listModels = async ({ apiKey, apiUrl, signal } = {}) => {
         const key = String(apiKey || '').trim();
         if (!key) throw new Error('请先填写 NonbiriAPI 密钥');
-        const response = await fetch(buildEndpoint('nonbiri', 'models'), {
+        const endpoint = resolveModelsApiUrl(apiUrl);
+        const response = await fetch(endpoint, {
             method: 'GET',
             headers: makeHeaders(key, false),
             signal
@@ -247,8 +284,8 @@
         return a.localeCompare(b, 'en', { numeric: true, sensitivity: 'base' });
     });
 
-    const testConnection = async ({ apiKey, signal } = {}) => {
-        await listModels({ apiKey, signal });
+    const testConnection = async ({ apiKey, apiUrl, signal } = {}) => {
+        await listModels({ apiKey, apiUrl, signal });
         return true;
     };
 
@@ -258,6 +295,8 @@
         defaultProviderId: DEFAULT_PROVIDER_ID,
         getProvider,
         buildEndpoint,
+        resolveImageApiUrl,
+        resolveModelsApiUrl,
         normalizeSize,
         buildPrompt,
         generateImage,

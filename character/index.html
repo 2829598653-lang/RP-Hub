@@ -1724,6 +1724,7 @@ You are carrying out a fictional character card creation and editing task. Act a
                                 ? mainSettings.imageGenProvider
                                 : ImageGeneration.defaultProviderId;
                             options.imageGenKey = mainSettings.imageGenKey || '';
+                            options.nonbiriImageApiUrl = String(mainSettings.nonbiriImageApiUrl || '').trim();
                             options.nonbiriImageModel = String(mainSettings.nonbiriImageModel || '').trim();
                             options.imageModel = mainSettings.imageModel === 'nai-diffusion-5-full'
                                 ? 'nai-diffusion-5-full'
@@ -1758,6 +1759,7 @@ You are carrying out a fictional character card creation and editing task. Act a
                 const options = reactive({
                     imageGenProvider: ImageGeneration.defaultProviderId,
                     imageGenKey: '',
+                    nonbiriImageApiUrl: '',
                     nonbiriImageModel: '',
                     imageModel: 'nai-diffusion-4-5-full',
                     imageArtists: cardUtils.getImageStyleArtists('vertical'),
@@ -2960,6 +2962,7 @@ ${FIRST_MESSAGE_FINAL_CHECKS}
                     try {
                         const result = await ImageGeneration.generateImage({
                             apiKey: options.imageGenKey,
+                            apiUrl: options.nonbiriImageApiUrl,
                             model: options.nonbiriImageModel,
                             prompt: ImageGeneration.buildPrompt(tag, options.imageArtists),
                             size: '竖图',
