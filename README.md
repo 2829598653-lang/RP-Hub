@@ -29,6 +29,29 @@
 
 接口必须允许浏览器所在网页发起请求（CORS）。网页能打开、密钥有效，并不代表接口一定允许浏览器直连。
 
+## NonbiriAPI 生图接入（本分支修改）
+
+本分支把生图服务拆成可切换的服务商。**NonbiriAPI 是新安装的默认生图服务**；旧版 STA1N / NAI 接入仍保留在“生图服务商”下拉框中。升级前已经保存过生图密钥的旧用户会继续使用旧版 STA1N / NAI，可在设置里手动切到 NonbiriAPI。
+
+NonbiriAPI 使用 OpenAI 兼容接口：
+
+- 基础地址：`https://nonbiri.sweet-home.io/v1`
+- 生图：`POST /v1/images/generations`
+- 模型列表：`GET /v1/models`
+- 鉴权：`Authorization: Bearer <Nonbiri API Key>`
+- 生图请求体：`model`、`prompt`、`n: 1`，以及按所选比例映射的 `size`（竖图 `1024x1536`、横图 `1536x1024`、方图 `1024x1024`）。若渠道明确提示不支持该尺寸，程序会自动省略 `size` 再试一次。
+
+配置步骤：
+
+1. 登录 [NonbiriAPI 控制台](https://nonbiri.sweet-home.io/)，创建 API Key，并确认该密钥或被授权的渠道支持 `images_generations`（`/v1/images/generations`）。密钥和模型 ID 均以控制台实际显示为准。
+2. 在 RP-Hub 打开 **设置 → 生图设置**，把“生图服务商”选为 **NonbiriAPI（OpenAI 兼容）**，填入 API Key。
+3. 点击“获取可用模型”。输入框会列出该密钥可访问的模型并把名称含 `image`、`flux`、`seedream` 等字样的模型排在前面；模型列表只用于辅助选择，**请选择控制台标记为生图类型的模型 ID**，也可以直接手动输入。
+4. 选择画风、比例、期望数量，再打开聊天输入区上方的“自动生图”开关。模型输出 `image###提示词###` 后，页面会用所选模型调用 Nonbiri 生图接口。
+
+适配器兼容标准 Images API 的 `data[0].url`、`data[0].b64_json` 和直接返回图片二进制的响应。NonbiriAPI 模式下，密钥只保存在当前浏览器的 RP-Hub 本地数据库里，由浏览器直接发送给 NonbiriAPI；它不会写进生图正则或聊天正文，也不存在于本项目源码中。NonbiriAPI 当前允许跨域直连，因此不需要额外部署代理服务。
+
+角色卡工坊的自动头像/重绘也跟随主界面的生图服务商与模型设置。NonbiriAPI 模式会等待接口返回后才替换头像；旧版 STA1N / NAI 仍沿用原来的图片 URL 方式。若请求失败，生图卡片会直接显示服务端返回的错误，例如密钥无效（401）、模型不支持该接口、额度不足或提示词被渠道拒绝。
+
 ## 记忆、工具与兼容模式
 
 ### 记忆系统

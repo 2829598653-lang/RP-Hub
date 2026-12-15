@@ -19,6 +19,7 @@
     <script src="https://cdn.jsdelivr.net/npm/dompurify@3.0.6/dist/purify.min.js"></script>
     <script src="../assets/js/built-in-content.js"></script>
     <script src="../assets/js/core-utils.js"></script>
+    <script src="../assets/js/image-generation.js"></script>
     <script src="../assets/js/api-utils.js"></script>
     <link rel="stylesheet" href="../assets/css/theme.css">
     <style>
@@ -435,7 +436,7 @@
                 </h3>
                 <div class="flex flex-col gap-4">
                     <div class="rounded-xl border border-base-300/60 bg-base-200/30 px-4 py-3 text-sm text-base-content/65">
-                        生图版本与画师串跟随主界面设置
+                        生图服务、模型与画风跟随主界面设置
                     </div>
                     <div class="grid grid-cols-1 gap-3 mt-2">
                         <div
@@ -1701,6 +1702,7 @@ You are carrying out a fictional character card creation and editing task. Act a
                 // Previews render in an isolated frame, so hand them the shared UI font stack.
                 const getWorkshopFontCss = () => getComputedStyle(document.documentElement).getPropertyValue('--font-sans').trim();
                 const IMAGE_GEN_BASE_URL = window.RPHubConfig.imageGenBaseUrl;
+                const ImageGeneration = window.RPHubImageGeneration;
 
                 // Main Settings Sync Listener
                 const setupSyncListener = () => {
@@ -1718,7 +1720,11 @@ You are carrying out a fictional character card creation and editing task. Act a
                             api.key = mainSettings.apiKey || '';
 
                             // Sync Image Gen
+                            options.imageGenProvider = ImageGeneration.providers[mainSettings.imageGenProvider]
+                                ? mainSettings.imageGenProvider
+                                : ImageGeneration.defaultProviderId;
                             options.imageGenKey = mainSettings.imageGenKey || '';
+                            options.nonbiriImageModel = String(mainSettings.nonbiriImageModel || '').trim();
                             options.imageModel = mainSettings.imageModel === 'nai-diffusion-5-full'
                                 ? 'nai-diffusion-5-full'
                                 : 'nai-diffusion-4-5-full';
@@ -1750,7 +1756,9 @@ You are carrying out a fictional character card creation and editing task. Act a
 
                 // Settings are supplied by the main page, not persisted a second time.
                 const options = reactive({
+                    imageGenProvider: ImageGeneration.defaultProviderId,
                     imageGenKey: '',
+                    nonbiriImageModel: '',
                     imageModel: 'nai-diffusion-4-5-full',
                     imageArtists: cardUtils.getImageStyleArtists('vertical'),
                     customModels: {
@@ -2936,7 +2944,43 @@ ${FIRST_MESSAGE_FINAL_CHECKS}
                     return `${IMAGE_GEN_BASE_URL}/generate?tag=${encodeURIComponent(tag)}&token=${tokenParam}&model=${options.imageModel}&artist=${encodeURIComponent(targetArtists)}&size=竖图&steps=40&scale=6&cfg=0&sampler=k_dpmpp_2m_sde&negative={{{{bad anatomy}}}},{bad feet},bad hands,{{{bad proportions}}},{blurry},cloned face,cropped,{{{deformed}}},{{{disfigured}}},error,{{{extra arms}}},{extra digit},{{{extra legs}}},extra limbs,{{extra limbs}},{fewer digits},{{{fused fingers}}},gross proportions,ink eyes,ink hair,jpeg artifacts,{{{{long neck}}}},low quality,{malformed limbs},{{missing arms}},{missing fingers},{{missing legs}},{{{more than 2 nipples}}},mutated hands,{{{mutation}}},normal quality,owres,{{poorly drawn face}},{{poorly drawn hands}},reen eyes,signature,text,{{too many fingers}},{{{ugly}}},username,uta,watermark,worst quality,{{{more than 2 legs}}},awkward hand sign,weird hand gesture,contorted hand,unnatural finger pose,deformed hand gesture{shaka},{hang loose},{{rock on}},{shaka sign}&nocache=0&noise_schedule=karras`;
                 };
 
-                const rerollAvatar = () => {
+                let avatarGenerationSeq = 0;
+                let avatarGenerationController = null;
+                const generateAvatarImage = async (tag) => {
+                    const requestId = ++avatarGenerationSeq;
+                    if (options.imageGenProvider !== 'nonbiri') {
+                        currentCharacter.value.avatar = generateAvatarUrl(tag);
+                        return true;
+                    }
+                    if (avatarGenerationController) avatarGenerationController.abort();
+                    const controller = new AbortController();
+                    avatarGenerationController = controller;
+                    const timeoutId = setTimeout(() => controller.abort(), 300000);
+                    isAvatarLoading.value = true;
+                    try {
+                        const result = await ImageGeneration.generateImage({
+                            apiKey: options.imageGenKey,
+                            model: options.nonbiriImageModel,
+                            prompt: ImageGeneration.buildPrompt(tag, options.imageArtists),
+                            size: '竖图',
+                            signal: controller.signal
+                        });
+                        if (requestId !== avatarGenerationSeq || !currentCharacter.value) return false;
+                        currentCharacter.value.avatar = result.url;
+                        return true;
+                    } catch (error) {
+                        if (requestId !== avatarGenerationSeq) return false;
+                        isAvatarLoading.value = false;
+                        const message = error?.name === 'AbortError' ? '生成超时' : (error?.message || '生成失败');
+                        showToast('头像生成失败：' + message, 'error');
+                        return false;
+                    } finally {
+                        clearTimeout(timeoutId);
+                        if (avatarGenerationController === controller) avatarGenerationController = null;
+                    }
+                };
+
+                const rerollAvatar = async () => {
                     const prompt = currentCharacter.value.avatar_prompt;
 
                     let tags = prompt.split(',').map(t => t.trim()).filter(t => t);
@@ -2955,13 +2999,8 @@ ${FIRST_MESSAGE_FINAL_CHECKS}
                     const newPrompt = tags.join(', ');
                     currentCharacter.value.avatar_prompt = newPrompt;
 
-                    // Generate new URL
-                    const newUrl = generateAvatarUrl(newPrompt);
-
-                    // Force update avatar
-                    currentCharacter.value.avatar = newUrl;
-
-                    showToast('已重新生成头像', 'success');
+                    const generated = await generateAvatarImage(newPrompt);
+                    if (generated) showToast('已重新生成头像', 'success');
                 };
 
                 // Generation Logic
@@ -3308,8 +3347,7 @@ JSON 字段（世界书/正则脚本）必须输出为合法的 JSON 数组，**
                                         currentCharacter.value.avatar_prompt = tag;
                                         // 仅在配置了密钥时才生成图片 URL 并赋值，否则保持为空或旧数据，直到最后提示用户
                                         if (options.imageGenKey) {
-                                            let url = generateAvatarUrl(tag);
-                                            currentCharacter.value.avatar = url;
+                                            generateAvatarImage(tag);
                                         }
                                     }
                                 }

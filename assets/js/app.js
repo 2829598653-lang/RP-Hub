@@ -1,4 +1,5 @@
 const { createApp, ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } = Vue;
+const ImageGeneration = window.RPHubImageGeneration;
 const { useTokenUsage } = window.RPHubComposables;
 const { createMessageRenderer } = window.RPHubMessageRenderer;
 const { AppNavigation } = window.RPHubLayoutComponents;
@@ -290,6 +291,14 @@ const app = createApp({
         const quotaError = ref(false);
 
         const fetchQuota = async () => {
+            // Nonbiri uses bearer-key balances inside its own console and has no
+            // public /api/api/getUser endpoint compatible with the old NAI hub.
+            if (isNonbiriImageProvider.value) {
+                quotaValue.value = 0;
+                quotaError.value = false;
+                quotaLoading.value = false;
+                return;
+            }
             quotaLoading.value = true;
             quotaError.value = false;
             try {
@@ -581,7 +590,9 @@ const app = createApp({
             uiTemplateInjectContext: false,
             uiTemplateMainModelAnalysis: true,
             fontSize: window.innerWidth > 768 ? 16 : 14,
+            imageGenProvider: ImageGeneration.defaultProviderId,
             imageGenKey: '',
+            nonbiriImageModel: '',
             imageStyle: 'vertical',
             customImageArtists: '',
             imageModel: 'nai-diffusion-4-5-full',
@@ -592,11 +603,24 @@ const app = createApp({
             fastModel: DEFAULT_API_CONFIG.fastModel
         });
         const v5UnsupportedImageStyles = new Set(['r18', 'lolita25d', 'anime']);
-        const availableImageStyleOptions = computed(() => settings.imageModel === 'nai-diffusion-5-full'
+        const imageGenProviderOptions = ImageGeneration.providerOptions;
+        const imageGenProviderInfo = computed(() => ImageGeneration.getProvider(settings.imageGenProvider));
+        const isNonbiriImageProvider = computed(() => settings.imageGenProvider === 'nonbiri');
+        const nonbiriImageModelList = ref([]);
+        const fetchingNonbiriImageModels = ref(false);
+        const availableImageStyleOptions = computed(() => isNonbiriImageProvider.value
+            ? imageStyleOptions
+            : settings.imageModel === 'nai-diffusion-5-full'
             ? imageStyleOptions.filter(option => !v5UnsupportedImageStyles.has(option.value))
             : imageStyleOptions);
         const getImageModelName = (value) => (imageModelOptions.find(option => option.value === value)?.label
             || imageModelOptions[0].label).replace(/（[^）]*）$/, '');
+        const getActiveImageModel = () => (isNonbiriImageProvider.value
+            ? String(settings.nonbiriImageModel || '').trim()
+            : settings.imageModel);
+        const getActiveImageModelName = () => (isNonbiriImageProvider.value
+            ? (String(settings.nonbiriImageModel || '').trim() || '未设置生图模型')
+            : getImageModelName(settings.imageModel));
         const normalizeFontSize = (value) => {
             const size = Number(value);
             return Number.isFinite(size) ? Math.max(12, Math.min(20, Math.round(size))) : 16;
@@ -835,7 +859,7 @@ const app = createApp({
         });
 
         // Watch image gen and model settings for sync
-        watch(() => [settings.imageGenKey, settings.imageModel, settings.imageStyle, settings.customImageArtists, settings.imageGenCount, settings.qualityModel, settings.balancedModel, settings.fastModel, settings.uiTemplateModel], () => {
+        watch(() => [settings.imageGenKey, settings.imageGenProvider, settings.imageModel, settings.nonbiriImageModel, settings.imageStyle, settings.customImageArtists, settings.imageGenCount, settings.qualityModel, settings.balancedModel, settings.fastModel, settings.uiTemplateModel], () => {
             syncSettingsToGenerator();
         });
 
@@ -1744,6 +1768,12 @@ const app = createApp({
                         settings.apiProviderId = legacyProvider?.id || (savedSettings.apiUrl ? 'custom' : DEFAULT_API_PROVIDER_ID);
                         if (!legacyProvider && savedSettings.apiUrl) settings.customApiUrl = savedSettings.apiUrl;
                     }
+                    if (!Object.prototype.hasOwnProperty.call(savedSettings, 'imageGenProvider')
+                        && String(savedSettings.imageGenKey || '').trim()) {
+                        // Existing users keep their previous NAI/STA1N setup.  New
+                        // installations default to Nonbiri instead.
+                        settings.imageGenProvider = 'sta1n';
+                    }
                     normalizeApiProviderSettings(savedSettings);
                 } else {
                     normalizeApiProviderSettings();
@@ -1757,6 +1787,10 @@ const app = createApp({
                     const legacySize = String(settings.imageSize || '');
                     settings.imageSize = legacySize.includes('横') ? '横图' : legacySize.includes('方') ? '方图' : '竖图';
                 }
+                if (!ImageGeneration.providers[settings.imageGenProvider]) {
+                    settings.imageGenProvider = ImageGeneration.defaultProviderId;
+                }
+                settings.nonbiriImageModel = String(settings.nonbiriImageModel || '').trim();
                 settings.imageGenCount = Math.min(8, Math.max(2, Math.round(Number(settings.imageGenCount) || 2)));
                 // Fonts are chosen per context now; drop the retired global font setting.
                 delete settings.fontFamily;
@@ -1959,6 +1993,7 @@ const app = createApp({
             const label = card.querySelector('.generated-image-progress-label');
             const bar = card.querySelector('.generated-image-progress-bar');
             card.classList.toggle('is-waiting', job.status === 'queued');
+            card.classList.toggle('is-indeterminate', job.status === 'running' && job.indeterminate === true);
             if (bar) bar.style.width = `${progress}%`;
 
             if (job.status === 'queued') {
@@ -1968,7 +2003,9 @@ const app = createApp({
                 return;
             }
             if (job.status === 'running') {
-                if (label) label.textContent = `生成中 ${Math.round(progress)}%`;
+                if (label) label.textContent = job.indeterminate
+                    ? (job.progressLabel || '正在生成，请稍候…')
+                    : `生成中 ${Math.round(progress)}%`;
                 return;
             }
 
@@ -1978,7 +2015,7 @@ const app = createApp({
                     ? `${task.baseUrl}/api/jobs/${encodeURIComponent(job.id)}/content?token=${encodeURIComponent(task.token)}`
                     : '';
             if (!imageUrl) {
-                card.classList.remove('is-generating');
+                card.classList.remove('is-generating', 'is-indeterminate');
                 card.classList.add('is-generation-error');
                 if (label) label.textContent = job.error || '生成失败';
                 return;
@@ -1987,52 +2024,99 @@ const app = createApp({
             const image = card.querySelector('img');
             image.style.height = '100%';
             image.src = imageUrl;
-            card.classList.remove('is-generating', 'is-generation-error', 'is-waiting');
+            card.classList.remove('is-generating', 'is-generation-error', 'is-waiting', 'is-indeterminate');
             card.dataset.imageJobState = job.status;
         };
 
-        const startGeneratedImageTask = (requestUrl, fresh = false) => {
+        const startGeneratedImageTask = (requestUrl, fresh = false, promptOverride = '') => {
             const request = new URL(requestUrl, window.location.href);
-            const token = request.searchParams.get('token') || settings.imageGenKey.trim();
-            request.searchParams.set('token', token);
-            const key = fresh ? `${request.href}#${Date.now()}-${Math.random()}` : request.href;
+            const requestedProvider = request.searchParams.get('provider');
+            const legacyImageOrigin = new URL(ImageGeneration.providers.sta1n.baseUrl).origin;
+            const providerId = requestedProvider || (request.origin === legacyImageOrigin ? 'sta1n' : ImageGeneration.defaultProviderId);
+            const isNonbiri = providerId === 'nonbiri';
+            const token = isNonbiri
+                ? settings.imageGenKey.trim()
+                : (request.searchParams.get('token') || settings.imageGenKey.trim());
+            const prompt = String(promptOverride || request.searchParams.get('tag') || '').trim();
+            if (!isNonbiri) request.searchParams.set('token', token);
+
+            // Nonbiri needs the actual prompt in the request body, so it is part
+            // of the cache key too.  Legacy requests already contain tag=... .
+            const reusableUrl = new URL(request.href);
+            if (!isNonbiri) reusableUrl.searchParams.set('nocache', '0');
+            const reusableKey = isNonbiri ? `${reusableUrl.href}\u0000${prompt}` : reusableUrl.href;
+            const key = fresh ? `${reusableKey}#${Date.now()}-${Math.random()}` : reusableKey;
             if (generatedImageTasks.has(key)) return generatedImageTasks.get(key);
-            const task = { key, requestUrl: request.href, baseUrl: request.origin, token, cards: new Set(), job: null };
+
+            const task = {
+                key,
+                requestUrl: request.href,
+                baseUrl: request.origin,
+                token,
+                providerId,
+                prompt,
+                cards: new Set(),
+                job: null
+            };
             const publish = (job) => {
                 task.job = job;
                 [...task.cards].forEach(card => renderGeneratedImageJob(card, task, job));
             };
             task.promise = (async () => {
-                let job = await fetchImageJobJson(`${task.baseUrl}/api/jobs`, {
-                    method: 'POST',
-                    headers: { 'content-type': 'application/json' },
-                    body: JSON.stringify(Object.fromEntries(request.searchParams.entries()))
-                });
-                publish(job);
-                let pollFailures = 0;
-                while (!['done', 'failed'].includes(job.status)) {
-                    await new Promise(resolve => setTimeout(resolve, 150));
+                let job;
+                if (isNonbiri) {
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), 300000);
+                    publish({ status: 'running', indeterminate: true, progressLabel: '服务端生成中，请稍候…' });
                     try {
-                        job = await fetchImageJobJson(`${task.baseUrl}/api/jobs/${encodeURIComponent(job.id)}?token=${encodeURIComponent(task.token)}`);
-                        pollFailures = 0;
+                        const result = await ImageGeneration.generateImage({
+                            apiKey: token,
+                            model: request.searchParams.get('model') || String(settings.nonbiriImageModel || '').trim(),
+                            prompt: ImageGeneration.buildPrompt(prompt, request.searchParams.get('artist') || ''),
+                            size: request.searchParams.get('size') || settings.imageSize,
+                            signal: controller.signal
+                        });
+                        job = { status: 'done', imageUrl: result.url };
                     } catch (error) {
-                        if (++pollFailures < 5) continue;
-                        throw error;
+                        const timedOut = error?.name === 'AbortError';
+                        job = {
+                            status: 'failed',
+                            error: timedOut ? '生成超时（超过 5 分钟），请稍后重试' : (error?.message || '生成失败')
+                        };
+                    } finally {
+                        clearTimeout(timeoutId);
                     }
                     publish(job);
+                } else {
+                    job = await fetchImageJobJson(`${task.baseUrl}/api/jobs`, {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify(Object.fromEntries(request.searchParams.entries()))
+                    });
+                    publish(job);
+                    let pollFailures = 0;
+                    while (!['done', 'failed'].includes(job.status)) {
+                        await new Promise(resolve => setTimeout(resolve, 150));
+                        try {
+                            job = await fetchImageJobJson(`${task.baseUrl}/api/jobs/${encodeURIComponent(job.id)}?token=${encodeURIComponent(task.token)}`);
+                            pollFailures = 0;
+                        } catch (error) {
+                            if (++pollFailures < 5) continue;
+                            throw error;
+                        }
+                        publish(job);
+                    }
                 }
                 if (fresh && job.status === 'done') {
-                    const reusableRequest = new URL(task.requestUrl);
-                    reusableRequest.searchParams.set('nocache', '0');
                     generatedImageTasks.delete(task.key);
-                    task.key = reusableRequest.href;
+                    task.key = reusableKey;
                     generatedImageTasks.set(task.key, task);
                 }
                 return job;
             })().catch((error) => {
-                const job = { status: 'failed', error: error.message || '生成失败' };
-                publish(job);
-                return job;
+                const failedJob = { status: 'failed', error: error.message || '生成失败' };
+                publish(failedJob);
+                return failedJob;
             });
             generatedImageTasks.set(key, task);
             return task;
@@ -2057,7 +2141,7 @@ const app = createApp({
             card.querySelector('.generated-image-spinner-path')?.style.setProperty('animation-delay', `-${animationTime % 1500}ms`);
             const label = card.querySelector('.generated-image-progress-label');
             const bar = card.querySelector('.generated-image-progress-bar');
-            const task = startGeneratedImageTask(requestUrl, options.fresh === true);
+            const task = startGeneratedImageTask(requestUrl, options.fresh === true, card.dataset.imagePrompt || '');
             if (!task.job) {
             if (label) label.textContent = '等待生成';
                 if (bar) bar.style.width = '0%';
@@ -2129,9 +2213,15 @@ const app = createApp({
             if (!sourceUrl) return;
             const nextImageUrl = new URL(sourceUrl, window.location.href);
             nextImageUrl.searchParams.set('tag', tags.join(', '));
-            nextImageUrl.searchParams.set('nocache', '1');
+            if (nextImageUrl.searchParams.get('provider') === 'nonbiri') {
+                nextImageUrl.searchParams.delete('nocache');
+            } else {
+                nextImageUrl.searchParams.set('nocache', '1');
+            }
 
             const originalContent = message.content;
+            const originalInlinePrompt = card.dataset.imagePrompt;
+            card.dataset.imagePrompt = tags.join(', ');
             const finishLoading = () => {
                 card.classList.remove('is-rerolling');
                 button.disabled = false;
@@ -2152,6 +2242,8 @@ const app = createApp({
                 nextTick(finishLoading);
                 return;
             }
+            if (originalInlinePrompt === undefined) delete card.dataset.imagePrompt;
+            else card.dataset.imagePrompt = originalInlinePrompt;
             finishLoading();
         };
 
@@ -2167,7 +2259,9 @@ const app = createApp({
             const targetArtists = cardUtils.getImageStyleArtists(settings.imageStyle, settings.customImageArtists);
             const styleName = imageStyleOptions.find(option => option.value === settings.imageStyle)?.label
                 || imageStyleOptions[0].label;
-            const modelName = getImageModelName(settings.imageModel);
+            const activeImageModel = getActiveImageModel();
+            const activeImageModelName = getActiveImageModelName();
+            const encodedActiveImageModel = encodeURIComponent(activeImageModel);
 
             // 动态替换 URL 中的 model、artist 和 size 参数
             const encodedTargetArtists = encodeURIComponent(targetArtists);
@@ -2176,8 +2270,8 @@ const app = createApp({
             if (newReplacement === oldReplacement) {
                 newReplacement = oldReplacement.replace(/artist=[^&]+/, 'artist=' + encodedTargetArtists);
             }
-            newReplacement = newReplacement.replace(/model=[^&]+/, 'model=' + settings.imageModel);
-            newReplacement = newReplacement.replace(/size=[^&]+/, 'size=' + settings.imageSize);
+            newReplacement = newReplacement.replace(/model=[^&]*/, 'model=' + encodedActiveImageModel);
+            newReplacement = newReplacement.replace(/size=[^&"\s]+/, 'size=' + settings.imageSize);
             regex.replacement = newReplacement;
 
             let messages = [];
@@ -2187,11 +2281,11 @@ const app = createApp({
                 messages.push(styleName);
             }
             const oldModel = oldReplacement.match(/model=([^&]+)/)?.[1];
-            if (oldModel !== settings.imageModel) {
-                messages.push(modelName);
+            if (oldModel !== encodedActiveImageModel) {
+                messages.push(activeImageModelName);
             }
             // 检查 Size 变化
-            const oldSize = oldReplacement.match(/size=([^&]+)/)?.[1];
+            const oldSize = oldReplacement.match(/size=([^&"\s]+)/)?.[1];
             if (oldSize !== settings.imageSize) {
                 messages.push(`比例: ${settings.imageSize}`);
             }
@@ -2213,6 +2307,24 @@ const app = createApp({
             }
         });
 
+        watch(() => settings.imageGenProvider, (providerId, previousProviderId) => {
+            if (providerId === previousProviderId) return;
+            enforceSpecialRules();
+            updateImageGenRegexState({ enableRegex: isAutoImageGenEnabled.value });
+            imageGenStatus.value = 'unknown';
+            if (isAutoImageGenEnabled.value) {
+                showToast(`生图服务已切换：${ImageGeneration.getProvider(providerId).shortLabel}`, 'success');
+            }
+            if (settings.imageGenKey.trim()) nextTick(() => checkImageGenStatus());
+        });
+
+        watch(() => settings.nonbiriImageModel, () => {
+            const messages = updateImageGenRegexState({ enableRegex: isAutoImageGenEnabled.value });
+            if (isAutoImageGenEnabled.value && messages.length > 0) {
+                showToast(`生图模型已切换：${messages.join('，')}`, 'success');
+            }
+        });
+
         watch(() => settings.imageStyle, () => {
             const messages = updateImageGenRegexState({ enableRegex: isAutoImageGenEnabled.value });
             if (isAutoImageGenEnabled.value && messages.length > 0) {
@@ -2227,6 +2339,7 @@ const app = createApp({
         });
 
         watch(() => settings.imageModel, (imageModel) => {
+            if (isNonbiriImageProvider.value) return;
             if (imageModel === 'nai-diffusion-5-full' && v5UnsupportedImageStyles.has(settings.imageStyle)) {
                 settings.imageStyle = 'vertical';
             }
@@ -3462,6 +3575,17 @@ const app = createApp({
         };
 
         const checkImageGenStatus = async () => {
+            if (isNonbiriImageProvider.value) {
+                if (!settings.imageGenKey.trim()) {
+                    imageGenStatus.value = 'unknown';
+                    imageGenLatency.value = 0;
+                    return;
+                }
+                await checkConnectionStatus(imageGenStatus, imageGenLatency, 'Nonbiri Image API', signal => (
+                    ImageGeneration.testConnection({ apiKey: settings.imageGenKey, signal })
+                ));
+                return;
+            }
             await checkConnectionStatus(imageGenStatus, imageGenLatency, 'Image API', signal => (
                 fetch(IMAGE_GEN_BASE_URL, {
                     method: 'HEAD',
@@ -3469,6 +3593,37 @@ const app = createApp({
                     signal
                 })
             ));
+        };
+
+        const fetchNonbiriImageModels = async () => {
+            const apiKey = settings.imageGenKey.trim();
+            if (!apiKey) {
+                showToast('请先填写 NonbiriAPI 密钥', 'warning');
+                return;
+            }
+            if (fetchingNonbiriImageModels.value) return;
+            fetchingNonbiriImageModels.value = true;
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 45000);
+            try {
+                const ids = await ImageGeneration.listModels({ apiKey, signal: controller.signal });
+                nonbiriImageModelList.value = ImageGeneration.sortImageModelIds(ids);
+                if (nonbiriImageModelList.value.length) {
+                    showToast(`已获取 ${nonbiriImageModelList.value.length} 个模型，可从输入框候选列表中选择`, 'success');
+                } else {
+                    showToast('接口连接成功，但当前密钥没有返回可用模型', 'warning');
+                }
+                imageGenStatus.value = 'connected';
+                imageGenLatency.value = 0;
+            } catch (error) {
+                const message = error?.name === 'AbortError' ? '请求超时' : (error?.message || '获取失败');
+                console.error('Nonbiri image model fetch failed:', error);
+                imageGenStatus.value = 'error';
+                showToast('获取 Nonbiri 生图模型失败：' + message, 'error');
+            } finally {
+                clearTimeout(timeoutId);
+                fetchingNonbiriImageModels.value = false;
+            }
         };
 
         const checkAllStatuses = () => {
@@ -6679,17 +6834,21 @@ const app = createApp({
         const enforceSpecialRules = () => {
             const imageGenToken = settings.imageGenKey.trim();
             const baseUrl = IMAGE_GEN_BASE_URL;
+            const useNonbiri = isNonbiriImageProvider.value;
 
             // 1. NAI画图正则 (统一版本)
             const imageGenRegexName = 'NAI画图正则';
             const targetArtists = cardUtils.getImageStyleArtists(settings.imageStyle, settings.customImageArtists);
 
             const encodedTargetArtists = encodeURIComponent(targetArtists);
-            const imageRequestUrl = `${baseUrl}/generate?tag=$1&token=${encodeURIComponent(imageGenToken)}&model=${settings.imageModel}&artist=${encodedTargetArtists}&size=${settings.imageSize}&steps=40&scale=6&cfg=0&sampler=k_dpmpp_2m_sde&negative={{{{bad anatomy}}}},{bad feet},bad hands,{{{bad proportions}}},{blurry},cloned face,cropped,{{{deformed}}},{{{disfigured}}},error,{{{extra arms}}},{extra digit},{{{extra legs}}},extra limbs,{{extra limbs}},{fewer digits},{{{fused fingers}}},gross proportions,ink eyes,ink hair,jpeg artifacts,{{{{long neck}}}},low quality,{malformed limbs},{{missing arms}},{missing fingers}},{{missing legs}},{{{more than 2 nipples}}},mutated hands,{{{mutation}}},normal quality,owres,{{poorly drawn face}},{{poorly drawn hands}},reen eyes,signature,text,{{too many fingers}},{{{ugly}}},username,uta,watermark,worst quality,{{{more than 2 legs}}},awkward hand sign,weird hand gesture,contorted hand,unnatural finger pose,deformed hand gesture,{shaka},{hang loose},{{rock on}},{shaka sign}&nocache=0&noise_schedule=karras`;
+            const imageRequestUrl = useNonbiri
+                ? `${ImageGeneration.buildEndpoint('nonbiri', 'images/generations')}?provider=nonbiri&model=${encodeURIComponent(getActiveImageModel())}&artist=${encodedTargetArtists}&size=${settings.imageSize}`
+                : `${baseUrl}/generate?tag=$1&token=${encodeURIComponent(imageGenToken)}&model=${settings.imageModel}&artist=${encodedTargetArtists}&size=${settings.imageSize}&steps=40&scale=6&cfg=0&sampler=k_dpmpp_2m_sde&negative={{{{bad anatomy}}}},{bad feet},bad hands,{{{bad proportions}}},{blurry},cloned face,cropped,{{{deformed}}},{{{disfigured}}},error,{{{extra arms}}},{extra digit},{{{extra legs}}},extra limbs,{{extra limbs}},{fewer digits},{{{fused fingers}}},gross proportions,ink eyes,ink hair,jpeg artifacts,{{{{long neck}}}},low quality,{malformed limbs},{{missing arms}},{missing fingers}},{{missing legs}},{{{more than 2 nipples}}},mutated hands,{{{mutation}}},normal quality,owres,{{poorly drawn face}},{{poorly drawn hands}},reen eyes,signature,text,{{too many fingers}},{{{ugly}}},username,uta,watermark,worst quality,{{{more than 2 legs}}},awkward hand sign,weird hand gesture,contorted hand,unnatural finger pose,deformed hand gesture,{shaka},{hang loose},{{rock on}},{shaka sign}&nocache=0&noise_schedule=karras`;
+            const imagePromptAttribute = useNonbiri ? ' data-image-prompt="$1"' : '';
             const imageGenRegexContent = {
                 name: imageGenRegexName,
                 regex: getImageTagRegex().toString(),
-            replacement: `<div class="generated-image-card is-generating" data-image-request="${imageRequestUrl}" style="width:100%;height:auto;max-width:100%;box-sizing:border-box;padding:2px;border:1px solid rgba(255,255,255,.58);background:transparent;position:relative;border-radius:12px;overflow:hidden;display:flex;justify-content:center;align-items:center;box-shadow:0 4px 14px rgba(148,163,184,.06)"><img alt="" style="max-width:100%;height:100%;width:100%;display:block;object-fit:contain;border-radius:9px;transition:transform .3s ease"><div class="generated-image-progress" aria-live="polite"><svg class="generated-image-spinner" viewBox="0 0 50 50" aria-hidden="true"><circle class="generated-image-spinner-path" cx="25" cy="25" r="20" fill="none" stroke-width="2"></circle></svg><span class="generated-image-progress-label">等待生成</span><span class="generated-image-progress-track"><i class="generated-image-progress-bar"></i></span></div><button type="button" class="generated-image-reroll" title="重新生成图片" aria-label="重新生成图片"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg></button></div>`,
+            replacement: `<div class="generated-image-card is-generating" data-image-request="${imageRequestUrl}"${imagePromptAttribute} style="width:100%;height:auto;max-width:100%;box-sizing:border-box;padding:2px;border:1px solid rgba(255,255,255,.58);background:transparent;position:relative;border-radius:12px;overflow:hidden;display:flex;justify-content:center;align-items:center;box-shadow:0 4px 14px rgba(148,163,184,.06)"><img alt="" style="max-width:100%;height:100%;width:100%;display:block;object-fit:contain;border-radius:9px;transition:transform .3s ease"><div class="generated-image-progress" aria-live="polite"><svg class="generated-image-spinner" viewBox="0 0 50 50" aria-hidden="true"><circle class="generated-image-spinner-path" cx="25" cy="25" r="20" fill="none" stroke-width="2"></circle></svg><span class="generated-image-progress-label">等待生成</span><span class="generated-image-progress-track"><i class="generated-image-progress-bar"></i></span></div><button type="button" class="generated-image-reroll" title="重新生成图片" aria-label="重新生成图片"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg></button></div>`,
                 placement: [2],
                 markdownOnly: true,
                 promptOnly: false,
@@ -6743,6 +6902,11 @@ const app = createApp({
             }
             saveData();
             fetchQuota();
+            if (isNonbiriImageProvider.value) {
+                imageGenStatus.value = 'unknown';
+                imageGenLatency.value = 0;
+                if (settings.imageGenKey.trim()) nextTick(() => checkImageGenStatus());
+            }
         });
 
         const prepareLoadedChatHistoryForDisplay = (messages = []) => messages
@@ -8217,7 +8381,7 @@ const app = createApp({
             updateModalRef, latestUpdateConfig,
             showConfirmModal, confirmMessage, modelMode, isGeminiModel, isTruncationEnabled, isPresetEnabled, chatModelSlots, selectChatModelSlot, reasoningEffortSlider, reasoningEffortLabel, // Export for template
             isGenerating, isReceiving, isThinking, hasActiveToolInlineWork, isConversationBusy, activeToolContinuationMessageId, activeToolContinuationHasResponse, userInput, pendingCardInteraction, clearPendingCardInteraction, pendingChatImages, pendingChatImageReadCount, requestChatImageSelection, handleChatImageSelection, removePendingChatImage, modelSearchQuery, activeModelTag, modelTags, characterSearchQuery, filteredModels, filteredCharacters,
-            user, settings, apiProviderOptions, selectedApiProvider, isCustomApiProvider, customApiProviderOptions, showApiProviderSelector, selectApiProvider, characters, currentCharacter, currentCharacterAvatar, currentCharacterIndex, switchingCharacterIndex, chatHistory, displayedChatMessages, handleChatScroll, presets, presetRoleOptions, fontSizeOptions, availableImageStyleOptions, imageModelOptions, imageSizeOptions, imageGenCountOptions, scopeOptions, uiTemplatePlacementOptions, worldInfoPositionOptions, getPresetRoleLabel, getPresetRoleDisplayLabel, getPresetRoleBadgeClass, getSortableItemKey, regexScripts, worldInfo,
+            user, settings, apiProviderOptions, selectedApiProvider, isCustomApiProvider, customApiProviderOptions, showApiProviderSelector, selectApiProvider, characters, currentCharacter, currentCharacterAvatar, currentCharacterIndex, switchingCharacterIndex, chatHistory, displayedChatMessages, handleChatScroll, presets, presetRoleOptions, fontSizeOptions, imageGenProviderOptions, imageGenProviderInfo, isNonbiriImageProvider, nonbiriImageModelList, fetchingNonbiriImageModels, fetchNonbiriImageModels, availableImageStyleOptions, imageModelOptions, imageSizeOptions, imageGenCountOptions, scopeOptions, uiTemplatePlacementOptions, worldInfoPositionOptions, getPresetRoleLabel, getPresetRoleDisplayLabel, getPresetRoleBadgeClass, getSortableItemKey, regexScripts, worldInfo,
             activeTools, activeToolAggressivenessOptions: ACTIVE_TOOL_AGGRESSIVENESS_OPTIONS, editingActiveTool, normalizeActiveTools, isWebActiveTool, getActiveToolDisplayDescription, getActiveToolResultCountMin, getActiveToolResultCountMax,
             getToolCallModeText, hasThinkingOrTools, isMessageThinkingOrRunning, isThinkingSummaryOpen, toggleThinkingSummary, markThinkingSummaryDetailOpened, getTimelineSteps,
             isStyleFilterDetailsOpen, toggleStyleFilterDetails, getStyleFilterHitSegments,

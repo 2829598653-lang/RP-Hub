@@ -1,0 +1,269 @@
+// Image-generation provider bridge.
+//
+// The original RP-Hub integration talks to STA1N/NAI's private job API.  Nonbiri
+// exposes an OpenAI-compatible Images API instead, so it needs a real POST with a
+// Bearer key and can return either a URL, base64 JSON, or image bytes.
+(function () {
+    'use strict';
+
+    const PROVIDERS = Object.freeze({
+        nonbiri: Object.freeze({
+            id: 'nonbiri',
+            label: 'NonbiriAPI（OpenAI 兼容）',
+            shortLabel: 'NonbiriAPI',
+            baseUrl: 'https://nonbiri.sweet-home.io/v1',
+            consoleUrl: 'https://nonbiri.sweet-home.io/',
+            auth: 'bearer'
+        }),
+        sta1n: Object.freeze({
+            id: 'sta1n',
+            label: 'STA1N / NAI（旧接口）',
+            shortLabel: 'STA1N / NAI',
+            baseUrl: 'https://nai.sta1n.cn',
+            consoleUrl: 'https://www.qianxun1688.com/links/D07F549B',
+            auth: 'legacy'
+        })
+    });
+
+    const DEFAULT_PROVIDER_ID = 'nonbiri';
+    const PROVIDER_OPTIONS = Object.freeze(Object.values(PROVIDERS).map(({ id, label }) => ({ value: id, label })));
+    const OPENAI_IMAGE_SIZES = Object.freeze({
+        '竖图': '1024x1536',
+        '横图': '1536x1024',
+        '方图': '1024x1024',
+        portrait: '1024x1536',
+        landscape: '1536x1024',
+        square: '1024x1024'
+    });
+
+    const getProvider = (providerId) => PROVIDERS[providerId] || PROVIDERS[DEFAULT_PROVIDER_ID];
+
+    const cleanBaseUrl = (value) => String(value || '').trim().replace(/\/+$/, '');
+
+    const buildEndpoint = (providerId, path) => {
+        const provider = getProvider(providerId);
+        return `${cleanBaseUrl(provider.baseUrl)}/${String(path || '').replace(/^\/+/, '')}`;
+    };
+
+    const normalizeSize = (size) => OPENAI_IMAGE_SIZES[String(size || '').trim()] || '';
+
+    const buildPrompt = (tag, extra = '') => {
+        const promptParts = [tag, extra]
+            .map(value => String(value || '').trim())
+            .filter(Boolean);
+        // A comma is already present when the caller supplies artist tags with
+        // trailing commas.  Joining with ", " keeps both formats tidy.
+        return promptParts.join(', ').replace(/,\s*,+/g, ', ').replace(/\s+/g, ' ').trim();
+    };
+
+    const extractErrorMessage = (payload, fallback = '') => {
+        if (!payload) return fallback;
+        if (typeof payload === 'string') return payload.trim() || fallback;
+        const candidates = [
+            payload.error?.message,
+            payload.error?.error?.message,
+            payload.error?.detail,
+            payload.message,
+            payload.detail,
+            payload.error
+        ];
+        for (const candidate of candidates) {
+            if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+            if (candidate && typeof candidate === 'object') {
+                const nested = extractErrorMessage(candidate, '');
+                if (nested) return nested;
+            }
+        }
+        return fallback;
+    };
+
+    const parseJsonSafely = (text) => {
+        if (!text) return null;
+        try {
+            return JSON.parse(text);
+        } catch {
+            return null;
+        }
+    };
+
+    const isImageDataUrl = (value) => /^data:image\/[a-z0-9.+-]+;base64,/i.test(String(value || ''));
+
+    const findImageValue = (payload, depth = 0) => {
+        if (!payload || depth > 5) return '';
+        if (typeof payload === 'string') {
+            const trimmed = payload.trim();
+            if (!trimmed) return '';
+            if (isImageDataUrl(trimmed) || /^https?:\/\//i.test(trimmed) || /^blob:/i.test(trimmed)) return trimmed;
+            return '';
+        }
+        if (Array.isArray(payload)) {
+            for (const item of payload) {
+                const found = findImageValue(item, depth + 1);
+                if (found) return found;
+            }
+            return '';
+        }
+        if (typeof payload !== 'object') return '';
+
+        // Standard OpenAI Images API fields come first.  Some compatible
+        // gateways wrap the standard response in one more object.
+        const knownKeys = ['url', 'b64_json', 'base64', 'image', 'image_url', 'data', 'images', 'output', 'result'];
+        for (const key of knownKeys) {
+            if (!Object.prototype.hasOwnProperty.call(payload, key)) continue;
+            const value = payload[key];
+            if (typeof value === 'string') {
+                const trimmed = value.trim();
+                if (!trimmed) continue;
+                if (isImageDataUrl(trimmed) || /^https?:\/\//i.test(trimmed) || /^blob:/i.test(trimmed)) return trimmed;
+                if (key === 'b64_json' || key === 'base64') return `data:image/png;base64,${trimmed}`;
+            }
+            const found = findImageValue(value, depth + 1);
+            if (found) return found;
+        }
+        return '';
+    };
+
+    const extractMarkdownImageUrl = (text) => {
+        const markdownMatch = String(text || '').match(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/i);
+        if (markdownMatch) return markdownMatch[1];
+        const urlMatch = String(text || '').match(/https?:\/\/[^\s"'<>]+/i);
+        return urlMatch ? urlMatch[0] : '';
+    };
+
+    const extractImageUrl = (payload, rawText = '') => {
+        const found = findImageValue(payload);
+        if (found) return found;
+        return extractMarkdownImageUrl(rawText);
+    };
+
+    const makeHeaders = (apiKey, json = true) => {
+        const headers = {
+            Authorization: `Bearer ${apiKey}`,
+            Accept: 'application/json, image/*'
+        };
+        if (json) headers['Content-Type'] = 'application/json';
+        return headers;
+    };
+
+    const readResponsePayload = async (response) => {
+        const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+        if (contentType.startsWith('image/')) {
+            const blob = await response.blob();
+            return { blob, payload: null, text: '', contentType };
+        }
+        const text = await response.text();
+        return { blob: null, payload: parseJsonSafely(text), text, contentType };
+    };
+
+    const throwIfHttpError = (response, payload, text) => {
+        if (response.ok) return;
+        const fallback = text ? String(text).slice(0, 500) : `HTTP ${response.status}`;
+        const message = extractErrorMessage(payload, fallback);
+        const error = new Error(`NonbiriAPI 请求失败（${response.status}）：${message}`);
+        error.status = response.status;
+        error.providerMessage = message;
+        throw error;
+    };
+
+    const isSizeRejectedError = (error) => /(?:size|尺寸|分辨率|resolution)/i.test(String(error?.providerMessage || error?.message || ''))
+        && /(?:invalid|unsupported|not support|不支持|无效|未知|unknown|must be|allowed)/i.test(String(error?.providerMessage || error?.message || ''));
+
+    /**
+     * Generate one image through Nonbiri's OpenAI-compatible endpoint.
+     * @returns {Promise<{url: string, revisedPrompt?: string}>}
+     */
+    const generateImage = async ({ apiKey, model, prompt, size = '竖图', signal } = {}) => {
+        const key = String(apiKey || '').trim();
+        const modelId = String(model || '').trim();
+        const cleanPrompt = String(prompt || '').trim();
+        if (!key) throw new Error('请先在生图设置中填写 NonbiriAPI 密钥');
+        if (!modelId) throw new Error('请先填写 NonbiriAPI 的生图模型 ID（可先获取可用模型）');
+        if (!cleanPrompt) throw new Error('生图提示词为空');
+
+        const requestOnce = async (withSize) => {
+            const body = { model: modelId, prompt: cleanPrompt, n: 1 };
+            const normalizedSize = normalizeSize(size);
+            if (withSize && normalizedSize) body.size = normalizedSize;
+            const response = await fetch(buildEndpoint('nonbiri', 'images/generations'), {
+                method: 'POST',
+                headers: makeHeaders(key, true),
+                body: JSON.stringify(body),
+                signal
+            });
+            const { blob, payload, text } = await readResponsePayload(response);
+            throwIfHttpError(response, payload, text);
+
+            if (blob) {
+                if (!blob.type.startsWith('image/')) throw new Error('NonbiriAPI 返回了未知的二进制内容');
+                return { url: URL.createObjectURL(blob), revisedPrompt: '' };
+            }
+            const url = extractImageUrl(payload, text);
+            if (!url) {
+                const apiMessage = extractErrorMessage(payload, '');
+                throw new Error(apiMessage || 'NonbiriAPI 已返回响应，但其中没有可显示的图片（需要 url、b64_json 或图片二进制）');
+            }
+            return {
+                url,
+                revisedPrompt: String(payload?.data?.[0]?.revised_prompt || payload?.revised_prompt || '')
+            };
+        };
+
+        try {
+            return await requestOnce(true);
+        } catch (error) {
+            // OpenAI-compatible gateways differ on whether their image channel
+            // accepts a size parameter.  Retry only when the server explicitly
+            // rejected the size, and let the channel choose its default.
+            if (normalizeSize(size) && isSizeRejectedError(error)) {
+                return requestOnce(false);
+            }
+            throw error;
+        }
+    };
+
+    const listModels = async ({ apiKey, signal } = {}) => {
+        const key = String(apiKey || '').trim();
+        if (!key) throw new Error('请先填写 NonbiriAPI 密钥');
+        const response = await fetch(buildEndpoint('nonbiri', 'models'), {
+            method: 'GET',
+            headers: makeHeaders(key, false),
+            signal
+        });
+        const { payload, text } = await readResponsePayload(response);
+        throwIfHttpError(response, payload, text);
+        const list = Array.isArray(payload?.data)
+            ? payload.data
+            : (Array.isArray(payload?.models) ? payload.models : (Array.isArray(payload) ? payload : []));
+        return [...new Set(list.map(item => {
+            if (typeof item === 'string') return item.trim();
+            return String(item?.id || item?.name || item?.model || '').trim();
+        }).filter(Boolean))];
+    };
+
+    const sortImageModelIds = (ids = []) => [...new Set(ids)].sort((a, b) => {
+        const aLooksImage = /(?:image|img|dall|flux|stable|diffusion|midjourney|seedream|kolors|imagen|recraft|ideogram|sd[0-9x]|wanx|doubao|jimeng)/i.test(a);
+        const bLooksImage = /(?:image|img|dall|flux|stable|diffusion|midjourney|seedream|kolors|imagen|recraft|ideogram|sd[0-9x]|wanx|doubao|jimeng)/i.test(b);
+        if (aLooksImage !== bLooksImage) return aLooksImage ? -1 : 1;
+        return a.localeCompare(b, 'en', { numeric: true, sensitivity: 'base' });
+    });
+
+    const testConnection = async ({ apiKey, signal } = {}) => {
+        await listModels({ apiKey, signal });
+        return true;
+    };
+
+    window.RPHubImageGeneration = Object.freeze({
+        providers: PROVIDERS,
+        providerOptions: PROVIDER_OPTIONS,
+        defaultProviderId: DEFAULT_PROVIDER_ID,
+        getProvider,
+        buildEndpoint,
+        normalizeSize,
+        buildPrompt,
+        generateImage,
+        listModels,
+        sortImageModelIds,
+        testConnection,
+        extractErrorMessage
+    });
+})();

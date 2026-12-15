@@ -1347,8 +1347,11 @@
                                                     <span>生图服务</span>
                                                     <span class="text-gray-400">·</span>
                                                     <span class="text-gray-500 font-medium whitespace-nowrap">
-                                                        <span v-if="quotaLoading">获取中...</span>
-                                                        <span v-else>{{ quotaError ? '查询失败' : quotaValue + ' 次' }}</span>
+                                                        <template v-if="isNonbiriImageProvider">NonbiriAPI</template>
+                                                        <template v-else>
+                                                            <span v-if="quotaLoading">获取中...</span>
+                                                            <span v-else>{{ quotaError ? '查询失败' : quotaValue + ' 次' }}</span>
+                                                        </template>
                                                     </span>
                                                 </div>
                                                 <span v-if="imageGenStatus === 'connected'"
@@ -1520,28 +1523,70 @@
                                             </svg>
                                             生图设置
                                         </h4>
-                                        <a href="https://www.qianxun1688.com/links/D07F549B" target="_blank"
+                                        <a :href="imageGenProviderInfo.consoleUrl" target="_blank"
                                             rel="noopener noreferrer"
                                             class="text-primary-600 hover:text-primary-700 hover:underline cursor-pointer transition-colors text-xs normal-case font-medium">
-                                            获取生图密钥
+                                            {{ settings.imageGenProvider === 'nonbiri' ? '打开 NonbiriAPI 控制台' : '获取生图密钥' }}
                                         </a>
                                     </div>
                                     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                        <!-- Image Provider -->
+                                        <div class="min-w-0 md:col-span-2">
+                                            <label class="settings-label">生图服务商</label>
+                                            <custom-select v-model="settings.imageGenProvider" :options="imageGenProviderOptions"
+                                                button-class="settings-control"
+                                                menu-class="text-sm">
+                                            </custom-select>
+                                            <p class="mt-2 text-xs leading-relaxed text-gray-500">
+                                                NonbiriAPI 使用 OpenAI 兼容的 <code>/v1/images/generations</code> 接口，需填写 Nonbiri 控制台签发的密钥与可用的生图模型 ID。旧版 STA1N / NAI 接入仍然保留。
+                                            </p>
+                                        </div>
+
+                                        <!-- Nonbiri Endpoint -->
+                                        <div v-if="settings.imageGenProvider === 'nonbiri'" class="min-w-0 md:col-span-2">
+                                            <label class="settings-label">接口地址</label>
+                                            <div class="settings-control flex items-center overflow-x-auto font-mono text-xs"
+                                                aria-label="NonbiriAPI 接口基础地址">
+                                                {{ imageGenProviderInfo.baseUrl }}/images/generations
+                                            </div>
+                                        </div>
+
                                         <!-- Image Key -->
                                         <div
                                             class="min-w-0">
                                             <label
-                                                class="settings-label">自动生图密钥</label>
+                                                class="settings-label">{{ settings.imageGenProvider === 'nonbiri' ? 'NonbiriAPI 密钥' : '自动生图密钥' }}</label>
                                             <secret-input v-model="settings.imageGenKey"
                                                 input-class="settings-control font-mono"
-                                                placeholder="STA1N密钥/NAI官方密钥"></secret-input>
+                                                :placeholder="settings.imageGenProvider === 'nonbiri' ? '填写 Nonbiri 控制台创建的 API Key' : 'STA1N密钥/NAI官方密钥'"></secret-input>
                                         </div>
 
                                         <!-- Image Model -->
                                         <div class="min-w-0">
-                                            <label
-                                                class="settings-label">生图版本</label>
-                                            <custom-select v-model="settings.imageModel" :options="imageModelOptions"
+                                            <div class="flex items-center justify-between gap-3">
+                                                <label class="settings-label !mb-0">{{ settings.imageGenProvider === 'nonbiri' ? '生图模型 ID' : '生图版本' }}</label>
+                                                <button v-if="settings.imageGenProvider === 'nonbiri'" type="button"
+                                                    @click="fetchNonbiriImageModels"
+                                                    :disabled="fetchingNonbiriImageModels"
+                                                    class="text-xs font-medium text-primary-600 hover:text-primary-700 disabled:cursor-wait disabled:opacity-60">
+                                                    {{ fetchingNonbiriImageModels ? '获取中…' : '获取可用模型' }}
+                                                </button>
+                                            </div>
+                                            <template v-if="settings.imageGenProvider === 'nonbiri'">
+                                                <input v-model.trim="settings.nonbiriImageModel" type="text"
+                                                    list="nonbiri-image-model-list"
+                                                    class="settings-control mt-2 font-mono"
+                                                    autocomplete="off" spellcheck="false"
+                                                    placeholder="填写控制台里的生图模型 ID">
+                                                <datalist id="nonbiri-image-model-list">
+                                                    <option v-for="model in nonbiriImageModelList" :key="model" :value="model"></option>
+                                                </datalist>
+                                                <p v-if="nonbiriImageModelList.length"
+                                                    class="mt-1.5 text-xs text-gray-400">
+                                                    已读取 {{ nonbiriImageModelList.length }} 个模型；带 image / flux / seedream 等字样的排在前面，生图模型请以 Nonbiri 控制台显示的类型为准。
+                                                </p>
+                                            </template>
+                                            <custom-select v-else v-model="settings.imageModel" :options="imageModelOptions"
                                                 button-class="settings-control"
                                                 menu-class="text-sm">
                                             </custom-select>
@@ -1559,7 +1604,7 @@
                                             <textarea v-if="settings.imageStyle === 'custom'"
                                                 v-model="settings.customImageArtists" rows="3"
                                                 class="settings-control mt-3 resize-y custom-scrollbar"
-                                                placeholder="输入自定义画师串"></textarea>
+                                                :placeholder="settings.imageGenProvider === 'nonbiri' ? '输入自定义画风提示词（会追加到模型生成的分镜提示词后）' : '输入自定义画师串'"></textarea>
                                         </div>
 
                                         <!-- Image Size -->
@@ -2516,7 +2561,7 @@
 
     <script>
         (function (stamp) {
-            ['built-in-content', 'core-utils', 'api-utils', 'data-services', 'runtime-services', 'cloud-backup',
+            ['built-in-content', 'core-utils', 'image-generation', 'api-utils', 'data-services', 'runtime-services', 'cloud-backup',
                 'update-check', 'ui-components', 'app'].forEach(name => {
                 document.write('<script src="assets/js/' + name + '.js?v=' + stamp + '"><\/script>');
             });
