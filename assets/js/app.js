@@ -2070,7 +2070,7 @@ const app = createApp({
                 let job;
                 if (isNonbiri) {
                     const controller = new AbortController();
-                    const timeoutId = setTimeout(() => controller.abort(), 300000);
+                    const timeoutId = setTimeout(() => controller.abort(), 900000);
                     publish({ status: 'running', indeterminate: true, progressLabel: '服务端生成中，请稍候…' });
                     try {
                         const result = await ImageGeneration.generateImage({
@@ -2086,7 +2086,7 @@ const app = createApp({
                         const timedOut = error?.name === 'AbortError';
                         job = {
                             status: 'failed',
-                            error: timedOut ? '生成超时（超过 5 分钟），请稍后重试' : (error?.message || '生成失败')
+                            error: timedOut ? '生成超时（超过 15 分钟），请稍后重试' : (error?.message || '生成失败')
                         };
                     } finally {
                         clearTimeout(timeoutId);

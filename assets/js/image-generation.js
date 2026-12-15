@@ -203,6 +203,56 @@
     const isSizeRejectedError = (error) => /(?:size|尺寸|分辨率|resolution)/i.test(String(error?.providerMessage || error?.message || ''))
         && /(?:invalid|unsupported|not support|不支持|无效|未知|unknown|must be|allowed)/i.test(String(error?.providerMessage || error?.message || ''));
 
+    const wait = (ms, signal) => new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(signal.reason || new DOMException('Operation aborted', 'AbortError'));
+            return;
+        }
+        const timeoutId = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        const onAbort = () => {
+            clearTimeout(timeoutId);
+            reject(signal.reason || new DOMException('Operation aborted', 'AbortError'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+
+    const resolveStatusUrl = (value, endpoint) => {
+        const statusUrl = new URL(String(value || ''), endpoint);
+        const apiOrigin = new URL(endpoint).origin;
+        if (!['http:', 'https:'].includes(statusUrl.protocol) || statusUrl.origin !== apiOrigin) {
+            throw new Error('生图服务返回了不安全的任务查询地址');
+        }
+        return statusUrl.href;
+    };
+
+    const waitForImageJob = async ({ payload, endpoint, apiKey, signal }) => {
+        if (!payload?.status_url) throw new Error('生图服务返回了异步任务，但没有提供 status_url');
+        const statusUrl = resolveStatusUrl(payload.status_url, endpoint);
+        const deadline = Date.now() + 900000;
+        while (Date.now() < deadline) {
+            await wait(1000, signal);
+            const response = await fetch(statusUrl, {
+                method: 'GET',
+                headers: makeHeaders(apiKey, false),
+                signal
+            });
+            const result = await readResponsePayload(response);
+            throwIfHttpError(response, result.payload, result.text);
+            const status = String(result.payload?.status || '').toLowerCase();
+            if (status === 'failed' || status === 'error' || status === 'cancelled') {
+                const message = extractErrorMessage(result.payload, '未知错误');
+                throw new Error(`生图任务失败：${message}`);
+            }
+            if (status === 'succeeded' || status === 'completed' || status === 'done' || result.payload?.data) {
+                return result.payload;
+            }
+        }
+        throw new Error('生图任务等待超时（超过 15 分钟）');
+    };
+
     /**
      * Generate one image through Nonbiri's OpenAI-compatible endpoint.
      * @returns {Promise<{url: string, revisedPrompt?: string}>}
@@ -233,14 +283,21 @@
                 if (!blob.type.startsWith('image/')) throw new Error('NonbiriAPI 返回了未知的二进制内容');
                 return { url: URL.createObjectURL(blob), revisedPrompt: '' };
             }
-            const url = extractImageUrl(payload, text);
+            let finalPayload = payload;
+            let finalText = text;
+            const status = String(payload?.status || '').toLowerCase();
+            if (response.status === 202 || ['queued', 'pending', 'running', 'processing'].includes(status)) {
+                finalPayload = await waitForImageJob({ payload, endpoint, apiKey: key, signal });
+                finalText = '';
+            }
+            const url = extractImageUrl(finalPayload, finalText);
             if (!url) {
-                const apiMessage = extractErrorMessage(payload, '');
+                const apiMessage = extractErrorMessage(finalPayload, '');
                 throw new Error(apiMessage || 'NonbiriAPI 已返回响应，但其中没有可显示的图片（需要 url、b64_json 或图片二进制）');
             }
             return {
                 url,
-                revisedPrompt: String(payload?.data?.[0]?.revised_prompt || payload?.revised_prompt || '')
+                revisedPrompt: String(finalPayload?.data?.[0]?.revised_prompt || finalPayload?.revised_prompt || '')
             };
         };
 

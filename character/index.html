@@ -2957,7 +2957,7 @@ ${FIRST_MESSAGE_FINAL_CHECKS}
                     if (avatarGenerationController) avatarGenerationController.abort();
                     const controller = new AbortController();
                     avatarGenerationController = controller;
-                    const timeoutId = setTimeout(() => controller.abort(), 300000);
+                    const timeoutId = setTimeout(() => controller.abort(), 900000);
                     isAvatarLoading.value = true;
                     try {
                         const result = await ImageGeneration.generateImage({
